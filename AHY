@@ -1,0 +1,103 @@
+package com.ahmed.app;
+import android.content.*;
+import android.graphics.*;
+
+/** Settings and geometry, all in screen pixels. */
+class State {
+    final float d; final SharedPreferences sp;
+    final RectF paper = new RectF(); final PointF ball = new PointF(), aim = new PointF();
+    int width, height;
+    boolean showPaper, showLine, showTools;
+    int dim, paperAlpha, lineAlpha, thickness;
+
+    State(Context c) {
+        d = c.getResources().getDisplayMetrics().density;
+        sp = c.getSharedPreferences("s", Context.MODE_PRIVATE);
+        load();
+    }
+
+    private void load() {
+        showPaper = sp.getBoolean("showPaper", true);
+        showLine = sp.getBoolean("showLine", true);
+        showTools = sp.getBoolean("showTools", true);
+        dim = sp.getInt("dim", 0);
+        paperAlpha = sp.getInt("paperAlpha", 40);
+        lineAlpha = sp.getInt("lineAlpha", 100);
+        thickness = sp.getInt("thickness", 3);
+    }
+
+    static float clamp(float v, float a, float z) { return Math.max(a, Math.min(z, v)); }
+
+    void screen(int w, int h) {
+        boolean first = width == 0;
+        width = w; height = h;
+        String k = w > h ? "L" : "P";
+        if (sp.contains(k + "l")) {
+            paper.set(sp.getFloat(k + "l", 0), sp.getFloat(k + "t", 0), sp.getFloat(k + "r", w), sp.getFloat(k + "b", h));
+            ball.set(sp.getFloat(k + "bx", w / 2f), sp.getFloat(k + "by", h / 2f));
+            aim.set(sp.getFloat(k + "ax", w), sp.getFloat(k + "ay", 0));
+        } else defaults();
+        fix();
+    }
+
+    private void defaults() {
+        paper.set(width * .08f, height * .18f, width * .92f, height * .78f);
+        ball.set(paper.centerX(), paper.top + paper.height() * .65f);
+        aim.set(paper.right, paper.top + paper.height() * .3f);
+    }
+
+    void reset() {
+        sp.edit().clear().apply();
+        load(); defaults(); fix();
+    }
+
+    void save() {
+        String k = width > height ? "L" : "P";
+        sp.edit().putBoolean("showPaper", showPaper).putBoolean("showLine", showLine).putBoolean("showTools", showTools)
+            .putInt("dim", dim).putInt("paperAlpha", paperAlpha).putInt("lineAlpha", lineAlpha).putInt("thickness", thickness)
+            .putFloat(k + "l", paper.left).putFloat(k + "t", paper.top).putFloat(k + "r", paper.right).putFloat(k + "b", paper.bottom)
+            .putFloat(k + "bx", ball.x).putFloat(k + "by", ball.y).putFloat(k + "ax", aim.x).putFloat(k + "ay", aim.y).apply();
+    }
+
+    /** Moves the paper together with the line, keeping it on screen. */
+    void move(float dx, float dy) {
+        dx = clamp(dx, -paper.left, width - paper.right);
+        dy = clamp(dy, -paper.top, height - paper.bottom);
+        paper.offset(dx, dy); ball.offset(dx, dy); aim.offset(dx, dy);
+    }
+
+    void resize(float dw, float dh) {
+        float min = 100 * d;
+        paper.right = clamp(paper.right + dw, paper.left + min, width);
+        paper.bottom = clamp(paper.bottom + dh, paper.top + min, height);
+        fix();
+    }
+
+    void fix() {
+        float min = 100 * d, m = 8 * d;
+        paper.left = clamp(paper.left, 0, width - min);
+        paper.top = clamp(paper.top, 0, height - min);
+        paper.right = clamp(paper.right, paper.left + min, width);
+        paper.bottom = clamp(paper.bottom, paper.top + min, height);
+        ball.set(clamp(ball.x, paper.left + m, paper.right - m), clamp(ball.y, paper.top + m, paper.bottom - m));
+    }
+
+    /** Distance from p along (dx,dy) to the paper edge. */
+    float reach(PointF p, float dx, float dy) {
+        float k = Float.MAX_VALUE;
+        if (dx > 0) k = Math.min(k, (paper.right - p.x) / dx);
+        if (dx < 0) k = Math.min(k, (paper.left - p.x) / dx);
+        if (dy > 0) k = Math.min(k, (paper.bottom - p.y) / dy);
+        if (dy < 0) k = Math.min(k, (paper.top - p.y) / dy);
+        return k == Float.MAX_VALUE ? 0 : Math.max(0, k);
+    }
+
+    /** Point where the line from the ball hits the edge. */
+    PointF hit() {
+        float dx = aim.x - ball.x, dy = aim.y - ball.y, n = (float) Math.hypot(dx, dy);
+        if (n < 1) return new PointF(ball.x, ball.y);
+        dx /= n; dy /= n;
+        float k = reach(ball, dx, dy);
+        return new PointF(ball.x + dx * k, ball.y + dy * k);
+    }
+}
