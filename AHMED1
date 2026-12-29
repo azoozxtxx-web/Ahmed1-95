@@ -1,0 +1,293 @@
+package com.ahmed.app;
+import android.app.*;
+import android.content.*;
+import android.content.res.Configuration;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.input.InputManager;
+import android.os.*;
+import android.util.DisplayMetrics;
+import android.view.*;
+import android.widget.*;
+import java.util.ArrayList;
+
+public class OverlayService extends Service {
+    static boolean running;
+
+    /** One floating window. */
+    class Win {
+        final View v; final WindowManager.LayoutParams p;
+        Win(View v, int w, int h, boolean touch) {
+            this.v = v;
+            int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+            if (!touch) flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            p = new WindowManager.LayoutParams(w, h, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, flags, PixelFormat.TRANSLUCENT);
+            p.gravity = Gravity.TOP | Gravity.LEFT;
+            if (Build.VERSION.SDK_INT >= 28) p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            if (Build.VERSION.SDK_INT >= 30) p.setFitInsetsTypes(0);
+            wm.addView(v, p);
+            all.add(this);
+        }
+        void update() { wm.updateViewLayout(v, p); }
+        void at(float x, float y) { p.x = (int) x; p.y = (int) y; update(); }
+        /** Hidden windows must not swallow touches. */
+        void show(boolean on) {
+            v.setVisibility(on ? View.VISIBLE : View.GONE);
+            if (on) p.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            else p.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            update();
+        }
+    }
+
+    interface Drag { void by(float dx, float dy); }
+
+    final ArrayList<Win> all = new ArrayList<>();
+    WindowManager wm; State s; Board board;
+    Win boardWin, ballKnob, aimKnob, moveKnob, sizeKnob, tools, panel, button;
+    boolean panelOpen;
+
+    static void toggle(Context c) {
+        Intent i = new Intent(c, OverlayService.class);
+        if (running) c.stopService(i); else c.startForegroundService(i);
+    }
+    @Override public IBinder onBind(Intent i) { return null; }
+
+    int dp(float v) { return Ui.dp(this, v); }
+
+    @SuppressWarnings("deprecation")
+    Point screenSize() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            Rect r = wm.getMaximumWindowMetrics().getBounds();
+            return new Point(r.width(), r.height());
+        }
+        DisplayMetrics m = new DisplayMetrics();
+        wm.getDefaultDisplay().getRealMetrics(m);
+        return new Point(m.widthPixels, m.heightPixels);
+    }
+
+    @Override public void onCreate() {
+        running = true;
+        getSystemService(NotificationManager.class).createNotificationChannel(
+            new NotificationChannel("a", "AHMED", NotificationManager.IMPORTANCE_LOW));
+        startForeground(1, new Notification.Builder(this, "a").setContentTitle("AHMED")
+            .setSmallIcon(android.R.drawable.ic_menu_edit).build());
+        wm = getSystemService(WindowManager.class);
+        s = new State(this);
+        Point size = screenSize();
+        s.screen(size.x, size.y);
+        build(size);
+    }
+
+    /** Windows are added bottom to top. */
+    void build(Point size) {
+        board = new Board(this, s);
+        boardWin = new Win(board, size.x, size.y, false);
+        // Android 12+ blocks touches passing through a more opaque window.
+        float max = .8f;
+        if (Build.VERSION.SDK_INT >= 31) max = getSystemService(InputManager.class).getMaximumObscuringOpacityForTouch();
+        boardWin.p.alpha = max;
+        boardWin.update();
+
+        ballKnob = knob("", 52, (dx, dy) -> { s.ball.offset(dx, dy); s.aim.offset(dx, dy); s.fix(); });
+        aimKnob = knob("", 48, (dx, dy) -> s.aim.offset(dx, dy));
+        aimKnob.v.setOnTouchListener(new View.OnTouchListener() {
+            float ox, oy;
+            public boolean onTouch(View v, MotionEvent e) {
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    PointF h = s.hit(); ox = h.x - e.getRawX(); oy = h.y - e.getRawY();
+                } else if (e.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                    s.aim.set(e.getRawX() + ox, e.getRawY() + oy); refresh();
+                } else s.save();
+                return true;
+            }
+        });
+        moveKnob = knob("✥", 40, (dx, dy) -> s.move(dx, dy));
+        sizeKnob = knob("⤡", 40, (dx, dy) -> s.resize(dx, dy));
+        tools = new Win(buildTools(), -2, -2, true);
+        panel = new Win(buildPanel(), dp(280), dp(200), true);
+        button = new Win(buildButton(), dp(54), dp(54), true);
+        button.at(dp(8), dp(120));
+        refresh();
+    }
+
+    Win knob(String label, int size, Drag drag) {
+        TextView t = Ui.text(this, label, 18, Color.WHITE);
+        t.setGravity(Gravity.CENTER);
+        if (!label.isEmpty()) {
+            GradientDrawable g = Ui.round(this, 0xCC146B4A, size);
+            g.setStroke(dp(1), Ui.ACCENT);
+            t.setBackground(g);
+        }
+        t.setOnTouchListener(new View.OnTouchListener() {
+            float x, y;
+            public boolean onTouch(View v, MotionEvent e) {
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) { x = e.getRawX(); y = e.getRawY(); }
+                else if (e.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                    drag.by(e.getRawX() - x, e.getRawY() - y);
+                    x = e.getRawX(); y = e.getRawY();
+                    refresh();
+                } else s.save();
+                return true;
+            }
+        });
+        return new Win(t, dp(size), dp(size), true);
+    }
+
+    void center(Win w, float x, float y) { w.at(x - w.p.width / 2f, y - w.p.height / 2f); }
+
+    /** Redraws and moves the handles to match the current geometry. */
+    void refresh() {
+        board.invalidate();
+        ballKnob.show(s.showLine); aimKnob.show(s.showLine);
+        moveKnob.show(s.showPaper && s.showTools); sizeKnob.show(s.showPaper && s.showTools);
+        tools.show(s.showTools);
+        PointF h = s.hit();
+        center(ballKnob, s.ball.x, s.ball.y);
+        center(aimKnob, h.x, h.y);
+        center(moveKnob, s.paper.left, s.paper.top);
+        center(sizeKnob, s.paper.right, s.paper.bottom);
+        tools.v.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+        int w = tools.v.getMeasuredWidth(), th = tools.v.getMeasuredHeight();
+        float y = s.paper.bottom + dp(24);
+        if (y + th > s.height) y = s.paper.top - th - dp(24);
+        if (y < 0) y = s.height - th - dp(4);
+        tools.at(State.clamp(s.paper.centerX() - w / 2f, 0, Math.max(0, s.width - w)), y);
+    }
+
+    void change() { refresh(); s.save(); }
+
+    View buildTools() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        bar.setPadding(dp(4), dp(4), dp(4), dp(4));
+        bar.setBackground(Ui.round(this, Ui.CARD, 14));
+        LinearLayout a = new LinearLayout(this), b = new LinearLayout(this);
+        String[] arrows = {"←", "↑", "↓", "→"};
+        float[][] dirs = {{-1, 0}, {0, -1}, {0, 1}, {1, 0}};
+        for (int i = 0; i < 4; i++) {
+            float[] v = dirs[i];
+            TextView c = Ui.chip(this, arrows[i], () -> {});
+            Ui.repeat(c, () -> { s.move(v[0] * dp(4), v[1] * dp(4)); refresh(); }, () -> s.save());
+            add(a, c, 46);
+        }
+        String[] names = {"عرض+", "عرض−", "طول+", "طول−"};
+        float[][] sizes = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        for (int i = 0; i < 4; i++) {
+            float[] v = sizes[i];
+            TextView c = Ui.chip(this, names[i], () -> {});
+            c.setTextSize(12);
+            Ui.repeat(c, () -> { s.resize(v[0] * dp(6), v[1] * dp(6)); refresh(); }, () -> s.save());
+            add(b, c, 46);
+        }
+        bar.addView(a); bar.addView(b);
+        return bar;
+    }
+
+    void add(LinearLayout row, View v, int w) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(w), dp(40));
+        p.setMargins(dp(2), dp(2), dp(2), dp(2));
+        row.addView(v, p);
+    }
+
+    View buildPanel() {
+        Context c = new ContextThemeWrapper(this, android.R.style.Theme_Material);
+        ScrollView scroll = new ScrollView(c);
+        scroll.setBackground(Ui.round(this, Ui.CARD, 20));
+        LinearLayout box = new LinearLayout(c);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        box.setPadding(dp(18), dp(14), dp(18), dp(14));
+        TextView title = Ui.text(c, "إعدادات AHMED", 18, Ui.ACCENT);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(title);
+        Ui.toggle(c, box, "إظهار الورقة البيانية", s.showPaper, v -> { s.showPaper = v == 1; change(); });
+        Ui.toggle(c, box, "إظهار الخط المتحرك", s.showLine, v -> { s.showLine = v == 1; change(); });
+        Ui.toggle(c, box, "إظهار أزرار التحريك", s.showTools, v -> { s.showTools = v == 1; change(); });
+        Ui.slider(c, box, "تعتيم الشاشة %", 0, 90, s.dim, v -> { s.dim = v; change(); });
+        Ui.slider(c, box, "وضوح الورقة %", 5, 100, s.paperAlpha, v -> { s.paperAlpha = v; change(); });
+        Ui.slider(c, box, "وضوح الخط %", 10, 100, s.lineAlpha, v -> { s.lineAlpha = v; change(); });
+        Ui.slider(c, box, "سمك الخط", 1, 14, s.thickness, v -> { s.thickness = v; change(); });
+        LinearLayout row = new LinearLayout(c);
+        row.setPadding(0, dp(12), 0, 0);
+        TextView reset = Ui.chip(c, "استعادة الافتراضي", () -> button.v.post(() -> { s.reset(); rebuild(); }));
+        TextView exit = Ui.chip(c, "إيقاف", () -> stopSelf());
+        exit.setBackground(Ui.round(this, 0xFFB3363B, 10));
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(42), 1);
+        p.setMargins(dp(3), 0, dp(3), 0);
+        row.addView(reset, p); row.addView(exit, new LinearLayout.LayoutParams(p));
+        box.addView(row);
+        scroll.addView(box);
+        return scroll;
+    }
+
+    View buildButton() {
+        TextView t = Ui.text(this, "⚙", 26, Color.WHITE);
+        t.setGravity(Gravity.CENTER);
+        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{0xFF2ED3A0, 0xFF0F5C8C});
+        g.setShape(GradientDrawable.OVAL);
+        g.setStroke(dp(2), 0xCCFFFFFF);
+        t.setBackground(g);
+        t.setOnTouchListener(new View.OnTouchListener() {
+            float sx, sy; int ox, oy; boolean moved;
+            public boolean onTouch(View v, MotionEvent e) {
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    sx = e.getRawX(); sy = e.getRawY(); ox = button.p.x; oy = button.p.y; moved = false;
+                } else if (e.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                    float dx = e.getRawX() - sx, dy = e.getRawY() - sy;
+                    if (Math.hypot(dx, dy) > dp(6)) moved = true;
+                    if (moved) {
+                        button.at(State.clamp(ox + dx, 0, s.width - button.p.width), State.clamp(oy + dy, 0, s.height - button.p.height));
+                        if (panelOpen) placePanel();
+                    }
+                } else if (e.getActionMasked() == MotionEvent.ACTION_UP && !moved) {
+                    panelOpen = !panelOpen;
+                    placePanel();
+                }
+                return true;
+            }
+        });
+        panelOpen = false;
+        return t;
+    }
+
+    void placePanel() {
+        panel.show(panelOpen);
+        if (!panelOpen) return;
+        ScrollView scroll = (ScrollView) panel.v;
+        panel.p.width = Math.min(dp(280), s.width - dp(16));
+        scroll.getChildAt(0).measure(View.MeasureSpec.makeMeasureSpec(panel.p.width, View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED);
+        panel.p.height = Math.min(scroll.getChildAt(0).getMeasuredHeight(), s.height - dp(48));
+        float x = button.p.x + button.p.width + dp(8);
+        if (x + panel.p.width > s.width) x = button.p.x - panel.p.width - dp(8);
+        panel.at(State.clamp(x, 0, s.width - panel.p.width), State.clamp(button.p.y, dp(24), s.height - panel.p.height - dp(24)));
+    }
+
+    void removeAll() {
+        for (Win w : all) wm.removeView(w.v);
+        all.clear();
+    }
+
+    void rebuild() {
+        int x = button.p.x, y = button.p.y;
+        removeAll();
+        build(new Point(s.width, s.height));
+        button.at(State.clamp(x, 0, s.width - button.p.width), State.clamp(y, 0, s.height - button.p.height));
+    }
+
+    @Override public void onConfigurationChanged(Configuration c) {
+        Point size = screenSize();
+        if (size.x == s.width && size.y == s.height) return;
+        s.save();
+        s.screen(size.x, size.y);
+        rebuild();
+    }
+
+    @Override public void onDestroy() {
+        running = false;
+        s.save();
+        removeAll();
+    }
+}
